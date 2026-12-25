@@ -9,6 +9,7 @@
 //! Rho facing right. Mirroring for left-facing happens at the very end.
 
 use crate::art::{paint, solid, Art, Ink, Shape};
+use crate::knot;
 use resvg::tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder, PixmapMut, Point, RadialGradient, Rect, SpreadMode,
     Stroke, Transform,
@@ -17,11 +18,10 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 
 pub type P = (f32, f32);
-/// Ribbon segments.
-pub const N: usize = 96;
+pub use crate::knot::N;
 /// Height of the prototype drawing; `size` pixels map to this.
 pub const HEIGHT: f32 = 576.0;
-const JOINT: P = (322.0, 190.0);
+const JOINT: P = knot::CENTRE[0];
 const LINE: f32 = 3.3;
 const DARK: u32 = 0x3b2922;
 /// Rope length while running, in units.
@@ -154,41 +154,12 @@ pub fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
 
-fn spline(c: &[P]) -> Vec<P> {
-    // Centripetal-ish Catmull-Rom through the control points.
-    let g = |i: isize| c[i.clamp(0, c.len() as isize - 1) as usize];
-    let mut out = vec![];
-    for i in 0..c.len() as isize - 1 {
-        let (a, b, d, e) = (g(i - 1), g(i), g(i + 1), g(i + 2));
-        for s in 0..24 {
-            let t = s as f32 / 24.0;
-            let f = |a: f32, b: f32, d: f32, e: f32| {
-                0.5 * (2.0 * b + (d - a) * t + (2.0 * a - 5.0 * b + 4.0 * d - e) * t * t + (3.0 * b - a - 3.0 * d + e) * t * t * t)
-            };
-            out.push((f(a.0, b.0, d.0, e.0), f(a.1, b.1, d.1, e.1)));
-        }
-    }
-    out.push(*c.last().unwrap());
-    out
-}
-
-/// The ρ knot's centreline, traced from the prototype: neck, left loop, right loop, tail.
-const KNOT: [P; 25] = [
-    (322.0, 190.0), (272.0, 206.0), (247.0, 250.0), (268.0, 291.0), (318.0, 304.0), (365.0, 326.0), (393.0, 374.0), (379.0, 432.0),
-    (334.0, 487.0), (281.0, 522.0), (218.0, 531.0), (164.0, 505.0), (155.0, 448.0), (184.0, 393.0), (238.0, 361.0), (300.0, 361.0),
-    (372.0, 352.0), (438.0, 366.0), (492.0, 407.0), (504.0, 464.0), (480.0, 514.0), (432.0, 527.0), (366.0, 504.0), (318.0, 442.0),
-    (352.0, 366.0),
-];
-const TAIL: [P; 5] = [(400.0, 322.0), (442.0, 309.0), (474.0, 290.0), (494.0, 262.0), (498.0, 226.0)];
-
 pub struct Rig {
     pub art: Art,
     knot: Shape0,
     ring: Shape0,
     spiral: Shape0,
     sprawl: Shape0,
-    /// Fractions of the length where the knot changes layer.
-    cut: [f32; 3],
 }
 
 /// A drawing command in world pixels.
@@ -251,23 +222,13 @@ struct Body {
     pts: Vec<P>,
     normal: Vec<P>,
     half: Vec<f32>,
-    /// Belly side: +1 = right of travel, -1 = left.
-    belly: Vec<f32>,
+    /// Two cream bands, as (low, high) fractions of the half-width; -1 = left of travel.
+    belly: [Vec<P>; 2],
     layer: Vec<i32>,
 }
 
 impl Rig {
     pub fn new() -> Rig {
-        let mut c: Vec<P> = KNOT.to_vec();
-        c.extend(TAIL);
-        let pts = spline(&c);
-        let near = |p: P| {
-            let i = (0..pts.len()).min_by(|a, b| d2(pts[*a], p).total_cmp(&d2(pts[*b], p))).unwrap();
-            let l = |n: usize| pts[..=n].windows(2).map(|w| d2(w[0], w[1]).sqrt()).sum::<f32>();
-            l(i) / l(pts.len() - 1)
-        };
-        // Neck dives under the rising strand; loops swap layers beneath the neck; tail goes under everything.
-        let cut = [near((391.0, 402.0)), near((455.0, 372.0)), near((352.0, 366.0))];
         let circle: Vec<P> = (0..=200)
             .map(|i| {
                 let a = FRAC_PI_2 + i as f32 / 200.0 * (TAU - 0.16);
@@ -283,7 +244,7 @@ impl Rig {
         let limp: Vec<P> = (0..=100).map(|i| i as f32 / 100.0).map(|t| (-t * 620.0, (t * 11.0).sin() * 62.0 * smooth(0.0, 0.2, t) + t * 30.0)).collect();
         let mut ring = resample(&circle);
         ring.len = RING_LEN;
-        Rig { art: Art::load(), knot: resample(&pts), ring, spiral: resample(&coil), sprawl: resample(&limp), cut }
+        Rig { art: Art::load(), knot: resample(&knot::CENTRE), ring, spiral: resample(&coil), sprawl: resample(&limp) }
     }
 
     fn body(&self, p: &Pose) -> Body {
@@ -315,26 +276,28 @@ impl Rig {
             angle.push(a);
         }
         let flat = lerp(1.0, 0.74, m.spiral);
-        let mut b = Body { pts: vec![], normal: vec![], half: vec![], belly: vec![], layer: vec![] };
+        let mut b = Body { pts: vec![], normal: vec![], half: vec![], belly: [vec![], vec![]], layer: vec![] };
         for i in 0..=N {
             let s = i as f32 / N as f32;
             let a = if i == 0 { angle[0] } else if i == N { angle[N - 1] } else { (angle[i - 1] + angle[i]) * 0.5 };
             b.pts.push((pts[i].0, pts[i].1 * flat));
             b.normal.push((-a.sin(), a.cos() * flat)); // right of travel, y down
-            // The neck slips in under the chin.
+            // Uncoiled, the neck slips in under the chin and the body tapers evenly.
             let chin = lerp(0.55, 1.0, smooth(0.0, 0.05, s));
-            let knot_w = 37.0 * chin * (1.0 - smooth(0.86, 1.02, s).powf(1.3));
+            let wheel_w = 37.0 * chin * (1.0 - smooth(0.86, 1.02, s).powf(1.3));
             let rope_w = 35.0 * chin * (1.0 - s.powf(2.4));
-            b.half.push(lerp(knot_w, rope_w, (m.trail + m.sprawl + m.ring * 0.6 + m.spiral * 0.4).min(1.0)).max(0.4));
-            // The belly swaps sides under the crossings, as drawn.
-            let c = &self.cut;
-            let knot_b = -1.0 + 2.0 * smooth(0.055, 0.12, s) - 2.0 * smooth(c[0], c[0] + 0.05, s) + 2.0 * smooth(0.36, 0.45, s) - 2.0 * smooth(0.665, 0.72, s)
-                + 2.0 * smooth(0.74, 0.86, s);
-            b.belly.push(kn * knot_b + m.ring + m.spiral + m.sprawl - m.trail);
+            let free = lerp(wheel_w, rope_w, (m.trail + m.sprawl + m.ring * 0.6 + m.spiral * 0.4).min(1.0));
+            b.half.push(lerp(free, knot::HALF[i], kn).max(0.4));
+            // Belly down when stretched out, inside when curled up, and as drawn in the knot.
+            let mix = |drawn: f32, down: f32, inside: f32| kn * drawn + m.trail * down + (1.0 - kn - m.trail) * inside;
+            let (ka, kb) = (knot::BELLY_A[i], knot::BELLY_B[i]);
+            b.belly[0].push((mix(ka.0, -1.0, -1.0), mix(ka.1, -0.06, -1.0)));
+            b.belly[1].push((mix(kb.0, 1.0, 0.06), mix(kb.1, 1.0, 1.0)));
+            let c = knot::CUT;
             b.layer.push(if kn > 0.5 {
-                if s < c[0] { 4 } else if s < c[1] { 1 } else if s < c[2] { 2 } else { 0 }
+                [4, 1, 2, 5, 2, 0][c.iter().filter(|c| i >= **c).count()]
             } else {
-                -(i as i32 / 6)
+                -(i as i32 / 10)
             });
         }
         b
@@ -375,13 +338,17 @@ impl Rig {
             }
         }
         layers.sort_by_key(|l| l.0);
-        let front = layers.pop().unwrap();
-        for l in &layers {
+        // The mane goes behind the neck but in front of everything the neck crosses.
+        let top = if m.knot() > 0.5 { 4 } else { layers[layers.len() - 1].0 };
+        let (front, rest): (Vec<_>, Vec<_>) = layers.into_iter().partition(|l| l.0 >= top);
+        for l in &rest {
             self.ribbon(&mut out, &b, l.1, l.2, body);
         }
         out.art(self.art.part("mane"), mane, &[]);
         out.art(self.art.part("far-horn"), head, &[]);
-        self.ribbon(&mut out, &b, front.1, front.2, body);
+        for l in &front {
+            self.ribbon(&mut out, &b, l.1, l.2, body);
+        }
 
         let paws = self.paws(p, &b, body, head);
         // Running paws tuck in behind the chin.
@@ -425,7 +392,7 @@ impl Rig {
         let lean = 0.10 * (t * 7.0).sin();
         let side = if p.facing < 0.0 { -1.0 } else { 1.0 };
         // While running, the flame streams away from the direction of travel.
-        let i = N - 8;
+        let i = N - 13;
         let away = (tip.0 - b.pts[i].0).atan2(-(tip.1 - b.pts[i].1));
         let ts = Transform::from_translate(q.x, q.y)
             .pre_concat(Transform::from_scale(p.k * side * grow, p.k * grow))
@@ -436,13 +403,20 @@ impl Rig {
     }
 
     fn ribbon(&self, out: &mut Scene, b: &Body, from: usize, to: usize, ts: Transform) {
-        // One extra segment each way hides the seams between layers.
+        // Pieces overlap by a step to hide their seams.
         let (i0, i1) = (from.saturating_sub(1), (to + 1).min(N));
         let edge = |i: usize, off: f32| (b.pts[i].0 + b.normal[i].0 * off, b.pts[i].1 + b.normal[i].1 * off);
-        let band = |lo: &dyn Fn(usize) -> f32, hi: &dyn Fn(usize) -> f32| -> Option<Path> {
+        let band = |(a0, a1): (usize, usize), over: f32, lo: &dyn Fn(usize) -> f32, hi: &dyn Fn(usize) -> f32| -> Option<Path> {
             let mut pb = PathBuilder::new();
-            let a: Vec<P> = (i0..=i1).map(|i| edge(i, hi(i))).collect();
-            let z: Vec<P> = (i0..=i1).rev().map(|i| edge(i, lo(i))).collect();
+            // `over` (part of a step) lets a coat reach just past the one below at a seam.
+            let side = |off: &dyn Fn(usize) -> f32| -> Vec<P> {
+                let mut v: Vec<P> = (a0..=a1).map(|i| edge(i, off(i))).collect();
+                if a0 > 0 { v.insert(0, lerp2(v[0], edge(a0 - 1, off(a0 - 1)), over)) }
+                if a1 < N { v.push(lerp2(v[v.len() - 1], edge(a1 + 1, off(a1 + 1)), over)) }
+                v
+            };
+            let (a, mut z) = (side(hi), side(lo));
+            z.reverse();
             pb.move_to(a[0].0, a[0].1);
             curve(&mut pb, &a);
             pb.line_to(z[0].0, z[0].1);
@@ -451,8 +425,11 @@ impl Rig {
             pb.finish()
         };
         let w = |i: usize| b.half[i];
-        out.fill(band(&|i| -w(i) - LINE, &|i| w(i) + LINE), solid(DARK, 1.0), ts);
-        if i1 == N {
+        // Only the sides are outlined, so a piece has no dark end where it meets the next one.
+        let core = |i: usize| (w(i) - 2.0 * LINE).max(0.0);
+        out.fill(band((i0, i1), 0.0, &|i| -w(i) - LINE, &|i| -core(i)), solid(DARK, 1.0), ts);
+        out.fill(band((i0, i1), 0.0, &core, &|i| w(i) + LINE), solid(DARK, 1.0), ts);
+        if to == N {
             let t = b.pts[N];
             out.fill(PathBuilder::from_circle(t.0, t.1, LINE + w(N)), solid(DARK, 1.0), ts);
         }
@@ -462,18 +439,34 @@ impl Rig {
         let c = |h: u32| Color::from_rgba8((h >> 16) as u8, (h >> 8) as u8, h as u8, 255);
         let stops = vec![GradientStop::new(0.0, c(0xf64412)), GradientStop::new(0.48, c(0xff5c20)), GradientStop::new(1.0, c(0xef430e))];
         let orange = LinearGradient::new(Point::from_xy(0.0, t - 40.0), Point::from_xy(60.0, bt + 41.0), stops, SpreadMode::Pad, Transform::identity());
-        out.fill(band(&|i| -inner(i), &inner), orange.map(paint).unwrap_or_else(|| solid(0xff5520, 1.0)), ts);
-        // Cream belly: a band that slides across the ribbon as the body twists.
-        let lo = |i: usize| (b.belly[i] * 0.52 - 0.46).max(-1.0) * inner(i);
-        let hi = |i: usize| (b.belly[i] * 0.52 + 0.46).min(1.0) * inner(i);
-        out.fill(band(&lo, &hi), solid(0xffecd0, 1.0), ts);
-        for i in (from..to).filter(|i| i % 3 == 1 && b.half[*i] > 12.0) {
-            let (a, z) = (edge(i, lo(i) * 0.8 + hi(i) * 0.2), edge(i, hi(i)));
-            let mid = lerp2(edge(i + 1, lo(i)), edge(i + 1, hi(i)), 0.6);
-            let mut pb = PathBuilder::new();
-            pb.move_to(a.0, a.1);
-            pb.quad_to(mid.0, mid.1, z.0, z.1);
-            out.line(pb.finish(), solid(0xd6a677, 0.48), 3.2, ts);
+        out.fill(band((i0, i1), 0.0, &|i| -inner(i), &inner), orange.map(paint).unwrap_or_else(|| solid(0xff5520, 1.0)), ts);
+        // The cream belly, with its scale lines.
+        for belly in &b.belly {
+            let (lo, hi) = (|i: usize| belly[i].0 * inner(i), |i: usize| belly[i].1 * inner(i));
+            let mut i = i0;
+            while i < i1 {
+                // Each stretch where the band has any width.
+                if hi(i) - lo(i) < 0.3 && hi(i + 1) - lo(i + 1) < 0.3 {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < i1 && (hi(i) - lo(i) >= 0.3 || hi(i + 1) - lo(i + 1) >= 0.3) {
+                    i += 1;
+                }
+                out.fill(band((start, i), 0.25, &lo, &hi), solid(0xffecd0, 1.0), ts);
+            }
+            for i in (from.max(1)..to).filter(|i| i % 4 == 2 && hi(*i) - lo(*i) > 16.0) {
+                // From the outline most of the way in, bowed a little towards the tail.
+                let (near, far) = if belly[i].0 + belly[i].1 < 0.0 { (lo(i), hi(i)) } else { (hi(i), lo(i)) };
+                let (a, z) = (edge(i, near), edge(i, lerp(near, far, 0.82)));
+                let (m0, m1) = (edge(i, lerp(near, far, 0.45)), edge(i + 1, lerp(near, far, 0.45)));
+                let mid = lerp2(m0, m1, 0.45);
+                let mut pb = PathBuilder::new();
+                pb.move_to(a.0, a.1);
+                pb.quad_to(mid.0, mid.1, z.0, z.1);
+                out.line(pb.finish(), solid(0xd6a677, 0.48), 3.2, ts);
+            }
         }
     }
 
@@ -482,9 +475,9 @@ impl Rig {
         let m = &p.mix;
         let mut out = [((0.0, 0.0), (0.0, 0.0)); 2];
         for (n, slot) in out.iter_mut().enumerate() {
-            let i = [15usize, 9][n];
+            let i = [25usize, 15][n];
             let kick = m.trail * 14.0 * (p.time * 15.0 + n as f32 * PI).sin();
-            let s = b.belly[i].signum() * (b.half[i] + 10.0);
+            let s = if m.trail > 0.5 { -1.0 } else { 1.0 } * (b.half[i] + 10.0);
             let hang = (b.pts[i].0 + b.normal[i].0 * s + kick, b.pts[i].1 + b.normal[i].1 * s - kick.abs() * 0.4);
             let kn = [(-31.0, 95.0), (15.0, 93.0)][n];
             let sl = [(20.0, 48.0), (68.0, 44.0)][n];
@@ -526,6 +519,9 @@ impl Rig {
     fn face(&self, out: &mut Scene, p: &Pose, ts: Transform) {
         let open = p.eyes == Eyes::Open;
         let mut skip = vec!["ellipse50", "ellipse51", "path1"];
+        if p.mix.knot() < 0.5 {
+            skip.push("throat");
+        }
         if p.mouth > 0.08 {
             skip.push("path51");
         }
@@ -701,10 +697,6 @@ impl Rig {
             }
         }
     }
-}
-
-fn d2(a: P, b: P) -> f32 {
-    (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
 }
 
 /// Continues a path through `v` as a smooth curve (quadratics through midpoints).

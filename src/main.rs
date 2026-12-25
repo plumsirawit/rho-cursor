@@ -3,6 +3,7 @@
 mod art;
 mod brain;
 mod hypr;
+mod knot;
 mod overlay;
 mod rig;
 mod sheet;

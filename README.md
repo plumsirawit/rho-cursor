@@ -59,6 +59,7 @@ sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=input
 | --- | --- |
 | `rho-prototype.svg` | the design; head, paws and flame are drawn from it directly (rebuild after editing) |
 | `src/rig.rs` | the body, one ribbon whose tangent angles are blended between poses, and all drawing |
+| `src/knot.rs` | the resting ρ, traced from the SVG by `tools/trace_knot.py` (needs numpy; rerun after editing the body) |
 | `src/brain.rs` | reactions to the mouse |
 | `src/hypr.rs` | runtime binds, pointer position and hiding the arrow, over Hyprland's sockets |
 | `src/overlay.rs` | the click-through Wayland surfaces |

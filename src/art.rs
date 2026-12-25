@@ -56,13 +56,20 @@ impl Art {
                     });
                     let ts = undo.pre_concat(p.abs_transform());
                     let Some(path) = p.data().clone().transform(ts) else { continue };
-                    // The face outline ends in a throat line; the procedural neck draws its own.
-                    let path = if p.id() == "path49" { without_last_segment(&path) } else { path };
                     let path = Rc::new(path);
+                    // The face outline ends in a throat line that only fits the resting neck, so it
+                    // is split off as its own shape, "throat".
+                    let split = (p.id() == "path49").then(|| split_last_segment(&path)).flatten();
+                    let pieces = match split {
+                        Some((face, throat)) => vec![(p.id().to_string(), Rc::new(face)), ("throat".to_string(), Rc::new(throat))],
+                        None => vec![(p.id().to_string(), path)],
+                    };
                     let out = self.parts.entry(part.to_string()).or_default();
                     let mut push = |paint: &usvg::Paint, opacity: f32, ink: Ink| {
                         if let Some(paint) = convert(paint, opacity, ts) {
-                            out.push(Shape { id: p.id().to_string(), path: path.clone(), paint, ink });
+                            for (id, path) in &pieces {
+                                out.push(Shape { id: id.clone(), path: path.clone(), paint: paint.clone(), ink: ink.clone() });
+                            }
                         }
                     };
                     if let Some(f) = p.fill() {
@@ -94,20 +101,27 @@ pub fn paint(shader: Shader<'static>) -> Paint<'static> {
     Paint { shader, anti_alias: true, ..Paint::default() }
 }
 
-fn without_last_segment(p: &Path) -> Path {
+fn split_last_segment(p: &Path) -> Option<(Path, Path)> {
     use resvg::tiny_skia::{PathBuilder, PathSegment::*};
     let segs: Vec<_> = p.segments().collect();
-    let mut pb = PathBuilder::new();
-    for s in &segs[..segs.len() - 1] {
-        match *s {
-            MoveTo(a) => pb.move_to(a.x, a.y),
-            LineTo(a) => pb.line_to(a.x, a.y),
-            QuadTo(a, b) => pb.quad_to(a.x, a.y, b.x, b.y),
-            CubicTo(a, b, c) => pb.cubic_to(a.x, a.y, b.x, b.y, c.x, c.y),
-            Close => pb.close(),
-        }
-    }
-    pb.finish().unwrap_or_else(|| p.clone())
+    let end = |s: &_| match *s {
+        MoveTo(a) | LineTo(a) | QuadTo(_, a) | CubicTo(_, _, a) => Some(a),
+        Close => None,
+    };
+    let add = |pb: &mut PathBuilder, s: &_| match *s {
+        MoveTo(a) => pb.move_to(a.x, a.y),
+        LineTo(a) => pb.line_to(a.x, a.y),
+        QuadTo(a, b) => pb.quad_to(a.x, a.y, b.x, b.y),
+        CubicTo(a, b, c) => pb.cubic_to(a.x, a.y, b.x, b.y, c.x, c.y),
+        Close => pb.close(),
+    };
+    let (last, rest) = segs.split_last()?;
+    let from = end(rest.last()?)?;
+    let (mut a, mut b) = (PathBuilder::new(), PathBuilder::new());
+    rest.iter().for_each(|s| add(&mut a, s));
+    b.move_to(from.x, from.y);
+    add(&mut b, last);
+    Some((a.finish()?, b.finish()?))
 }
 
 fn convert(p: &usvg::Paint, opacity: f32, ts: Transform) -> Option<Paint<'static>> {
