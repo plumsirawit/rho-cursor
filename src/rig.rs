@@ -23,6 +23,9 @@ pub use crate::knot::N;
 pub const HEIGHT: f32 = 576.0;
 const JOINT: P = knot::CENTRE[0];
 const LINE: f32 = 3.3;
+/// Longest reach of a paw, and how far click sparks may be before they are left behind.
+const ARM: f32 = 420.0;
+const SPARKS: f32 = 900.0;
 const DARK: u32 = 0x3b2922;
 /// Rope length while running, in units.
 pub const TRAIL_LEN: f32 = 980.0;
@@ -253,11 +256,11 @@ impl Rig {
         // The rope's own angles, seen from Rho's right-facing frame.
         let mut trail = vec![PI; N];
         let mut prev = PI;
-        for i in 0..N.min(p.rope.len().saturating_sub(1)) {
-            let (a, b) = (p.rope[i], p.rope[i + 1]);
+        for (i, (out, ab)) in trail.iter_mut().zip(p.rope.windows(2)).enumerate() {
+            let (a, b) = (ab[0], ab[1]);
             prev += wrap((b.1 - a.1).atan2((b.0 - a.0) * side) - prev);
             let s = i as f32 / N as f32;
-            trail[i] = prev + 0.62 * smooth(0.0, 0.3, s) * (s * 15.0 - p.time * 11.0).sin();
+            *out = prev + 0.62 * smooth(0.0, 0.3, s) * (s * 15.0 - p.time * 11.0).sin();
         }
         let len = kn * self.knot.len + m.trail * TRAIL_LEN + m.ring * self.ring.len + m.spiral * self.spiral.len + m.sprawl * self.sprawl.len;
         let step = len / N as f32;
@@ -486,7 +489,10 @@ impl Rig {
             let mut c = Point::from_xy(q.0, q.1);
             body.map_point(&mut c);
             let r = p.reach[n];
-            *slot = ((c.x, c.y), lerp2((c.x, c.y), p.pointer, r));
+            // An arm is only so long; a pointer that dashed away is out of reach.
+            let d = (p.pointer.0 - c.x, p.pointer.1 - c.y);
+            let short = (ARM * p.k / d.0.hypot(d.1).max(1.0)).min(1.0) * r;
+            *slot = ((c.x, c.y), (c.x + d.0 * short, c.y + d.1 * short));
         }
         let _ = head;
         out
@@ -583,6 +589,7 @@ impl Rig {
         let at = |q: Point, s: f32| Transform::from_row(p.k * s, 0.0, 0.0, p.k * s, q.x, q.y);
         for fx in &p.fx {
             match *fx {
+                Fx::Sparks(c, _) if (c.0 - p.root.0).hypot(c.1 - p.root.1) > SPARKS * p.k => {}
                 Fx::Sparks(c, t) => {
                     let s = 0.75 + 0.6 * (1.0 - (1.0 - t).powi(3));
                     let fade = 1.0 - smooth(0.55, 1.0, t);
@@ -732,4 +739,32 @@ pub fn ember(size: f32, pressed: bool) -> Scene {
     out.fill(flame(0.0), solid(if pressed { 0xff5c20 } else { 0xffb522 }, 1.0), ts);
     out.fill(PathBuilder::from_oval(Rect::from_xywh(6.5, 9.0, 5.5, 6.5).unwrap()), solid(0xfff2c3, 1.0), ts);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::{Brain, Input};
+
+    /// Clicks, then moves 3000 px in 200 ms; returns the widest scene of the next second.
+    fn widest(size: f32, held: bool, sparks: bool) -> f32 {
+        let (rig, mut b, dt) = (Rig::new(), Brain::new(size, (0.0, 0.0)), 1.0 / 60.0);
+        b.step(dt, &Input { press: [1, 0, 0], held: [held, false, false], ..Input::default() });
+        (1..60)
+            .map(|n| {
+                let p = ((n as f32 / 12.0).min(1.0) * 3000.0, 0.0);
+                let mut pose = b.step(dt, &Input { p, held: [held, false, false], ..Input::default() });
+                if !sparks { pose.fx.clear() }
+                let r = rig.draw(&pose).bounds().unwrap();
+                r.2 - r.0
+            })
+            .fold(0.0, f32::max)
+    }
+    #[test]
+    fn a_click_then_a_dash_does_not_stretch_the_scene() {
+        for (held, sparks) in [(false, true), (false, false), (true, true), (true, false)] {
+            let w = widest(120.0, held, sparks);
+            assert!(w < 700.0, "held {held}, sparks {sparks}: {w} px wide");
+        }
+    }
 }

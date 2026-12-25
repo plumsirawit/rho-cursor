@@ -151,7 +151,12 @@ impl Overlay {
         Ok(())
     }
 
-    /// Shows a frame. `ember` is (scene, hot spot), absent when the real arrow is kept.
+    /// Whether Rho can really be drawn where the pointer is.
+    pub fn covers(&self, p: P) -> bool {
+        self.state.outputs.iter().filter_map(|o| o.screen.as_ref()).any(|s| s.ready && s.mon.contains(p))
+    }
+
+    /// Shows a frame. `ember` is (scene, hot spot), absent while the real arrow is visible.
     pub fn show(&mut self, rho: &Scene, ember: Option<(&Scene, P)>) -> Result<(), String> {
         let qh = self.queue.handle();
         let State { outputs, busy, shm, frame, .. } = &mut self.state;
@@ -161,6 +166,8 @@ impl Overlay {
             s.rho.draw(shm, busy, &qh, &s.mon, rho, (0.0, 0.0))?;
             if let Some((e, at)) = ember {
                 s.ember.draw(shm, busy, &qh, &s.mon, e, at)?;
+            } else {
+                s.ember.hide();
             }
             if was || s.rho.shown || s.ember.shown {
                 s.surface.frame(&qh, ());
@@ -231,21 +238,30 @@ impl State {
     }
 }
 
+/// The part of a world rectangle that falls on a monitor, in whole logical pixels relative to
+/// it. Cutting to the monitor also bounds the buffer size.
+fn visible(b: (f32, f32, f32, f32), mon: &Monitor) -> Option<(f32, f32, f32, f32)> {
+    let (x0, y0) = ((b.0 - mon.x - 1.0).floor().max(0.0), (b.1 - mon.y - 1.0).floor().max(0.0));
+    let (x1, y1) = ((b.2 - mon.x + 1.0).ceil().min(mon.w.ceil()), (b.3 - mon.y + 1.0).ceil().min(mon.h.ceil()));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
 impl Sprite {
+    fn hide(&mut self) {
+        if self.shown {
+            self.surface.attach(None, 0, 0);
+            self.surface.commit();
+            self.shown = false;
+        }
+    }
+
     fn draw(&mut self, shm: &wl_shm::WlShm, busy: &mut Vec<(u32, usize)>, qh: &QueueHandle<State>, mon: &Monitor, scene: &Scene, at: P) -> Result<(), String> {
         let Some(b) = scene.bounds() else { return Ok(()) };
-        // Whole logical pixels, relative to this monitor.
-        let (x0, y0) = ((b.0 + at.0 - mon.x - 1.0).floor(), (b.1 + at.1 - mon.y - 1.0).floor());
-        let (x1, y1) = ((b.2 + at.0 - mon.x + 1.0).ceil(), (b.3 + at.1 - mon.y + 1.0).ceil());
-        let (w, h) = (x1 - x0, y1 - y0);
-        if x1 <= 0.0 || y1 <= 0.0 || x0 >= mon.w || y0 >= mon.h || w > 2000.0 || h > 2000.0 {
-            if self.shown {
-                self.surface.attach(None, 0, 0);
-                self.surface.commit();
-                self.shown = false;
-            }
+        let Some((x0, y0, x1, y1)) = visible((b.0 + at.0, b.1 + at.1, b.2 + at.0, b.3 + at.1), mon) else {
+            self.hide();
             return Ok(());
-        }
+        };
+        let (w, h) = (x1 - x0, y1 - y0);
         let id = self.surface.id().protocol_id();
         let Some(slot) = (0..4).find(|s| !busy.contains(&(id, *s))) else { return Ok(()) };
         let (pw, ph) = ((w * mon.scale).round().max(1.0) as u32, (h * mon.scale).round().max(1.0) as u32);
@@ -297,9 +313,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
 }
 impl Dispatch<wl_output::WlOutput, u32> for State {
     fn event(st: &mut Self, _: &wl_output::WlOutput, e: wl_output::Event, global: &u32, _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_output::Event::Name { name } = e {
-            if let Some(o) = st.outputs.iter_mut().find(|o| o.global == *global) { o.name = Some(name) }
-        }
+        let wl_output::Event::Name { name } = e else { return };
+        if let Some(o) = st.outputs.iter_mut().find(|o| o.global == *global) { o.name = Some(name) }
     }
 }
 impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for State {
@@ -336,3 +351,15 @@ delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore shell::ZwlrLayerShellV1);
 delegate_noop!(State: ignore WpViewporter);
 delegate_noop!(State: ignore WpViewport);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn huge_scenes_are_cut_to_the_monitor_not_dropped() {
+        let mon = Monitor { name: "A".into(), x: 1000.0, y: 0.0, w: 1440.0, h: 900.0, scale: 2.0 };
+        assert_eq!(visible((-500.0, 100.0, 9000.0, 300.0), &mon), Some((0.0, 99.0, 1440.0, 301.0)));
+        assert_eq!(visible((1100.5, 50.0, 1200.0, 60.0), &mon), Some((99.0, 49.0, 201.0, 61.0)));
+        assert_eq!(visible((0.0, 0.0, 900.0, 300.0), &mon), None);
+    }
+}

@@ -6,6 +6,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Starts the error for a request Hyprland understood but rejected, so repeating it is no use.
+pub const REFUSED: &str = "Hyprland refused";
+
 pub struct Hypr {
     dir: PathBuf,
 }
@@ -18,6 +21,12 @@ pub struct Monitor {
     pub w: f32,
     pub h: f32,
     pub scale: f32,
+}
+
+impl Monitor {
+    pub fn contains(&self, p: (f32, f32)) -> bool {
+        p.0 >= self.x && p.1 >= self.y && p.0 <= self.x + self.w && p.1 <= self.y + self.h
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -37,9 +46,10 @@ impl Hypr {
         Ok(Hypr { dir: PathBuf::from(run).join("hypr").join(sig) })
     }
 
-    pub fn ask(&self, cmd: &str) -> std::io::Result<String> {
+    fn ask(&self, cmd: &str, patience: u64) -> std::io::Result<String> {
         let mut s = UnixStream::connect(self.dir.join(".socket.sock"))?;
-        s.set_read_timeout(Some(Duration::from_millis(1000)))?;
+        s.set_read_timeout(Some(Duration::from_millis(patience)))?;
+        s.set_write_timeout(Some(Duration::from_millis(patience)))?;
         s.write_all(cmd.as_bytes())?;
         let mut out = String::new();
         s.read_to_string(&mut out)?;
@@ -47,13 +57,19 @@ impl Hypr {
     }
 
     pub fn pointer(&self) -> Option<(f32, f32)> {
-        let r = self.ask("cursorpos").ok()?;
+        let r = self.ask("cursorpos", 250).ok()?;
         let (x, y) = r.trim().split_once(',')?;
         Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
     }
 
-    pub fn monitors(&self) -> Vec<Monitor> {
-        self.ask("j/monitors").map(|r| parse_monitors(&r)).unwrap_or_default()
+    /// None when Hyprland gives no usable answer, which is not the same as having no monitors.
+    pub fn monitors(&self) -> Option<Vec<Monitor>> {
+        parse_monitors(&self.ask("j/monitors", 1000).ok()?)
+    }
+
+    /// Whether the compositor still exists, even if it is too busy to answer.
+    pub fn running(&self) -> bool {
+        UnixStream::connect(self.dir.join(".socket.sock")).is_ok()
     }
 
     /// Reports mouse buttons and the wheel as custom events, and hides the arrow.
@@ -88,9 +104,9 @@ end }}"#
     }
 
     fn eval(&self, lua: &str) -> Result<(), String> {
-        match self.ask(&format!("eval {lua}")) {
+        match self.ask(&format!("eval {lua}"), 1000) {
             Ok(r) if r.trim() == "ok" => Ok(()),
-            Ok(r) => Err(format!("Hyprland refused: {}", r.trim())),
+            Ok(r) => Err(format!("{REFUSED}: {}", r.trim())),
             Err(e) => Err(format!("cannot reach Hyprland: {e}")),
         }
     }
@@ -102,10 +118,10 @@ end }}"#
     }
 }
 
-fn parse_monitors(json: &str) -> Vec<Monitor> {
-    let Ok(Value::Array(list)) = serde_json::from_str(json) else { return vec![] };
+fn parse_monitors(json: &str) -> Option<Vec<Monitor>> {
+    let Ok(Value::Array(list)) = serde_json::from_str(json) else { return None };
     list.iter()
-        .filter_map(|m| {
+        .map(|m| {
             let n = |k: &str| m[k].as_f64().map(|v| v as f32);
             let scale = n("scale")?.max(0.1);
             let (w, h) = (n("width")? / scale, n("height")? / scale);
@@ -173,7 +189,14 @@ mod tests {
     }
     #[test]
     fn rotated_and_scaled_monitors() {
-        let m = parse_monitors(r#"[{"name":"A","x":0,"y":0,"width":2880,"height":1800,"scale":2.0,"transform":0},{"name":"B","x":1440,"y":-5,"width":1920,"height":1080,"scale":1.0,"transform":1}]"#);
+        let m = parse_monitors(r#"[{"name":"A","x":0,"y":0,"width":2880,"height":1800,"scale":2.0,"transform":0},{"name":"B","x":1440,"y":-5,"width":1920,"height":1080,"scale":1.0,"transform":1}]"#).unwrap();
         assert_eq!((m[0].w, m[0].h, m[1].w, m[1].h), (1440.0, 900.0, 1080.0, 1920.0));
+    }
+    #[test]
+    fn a_bad_answer_is_not_an_empty_desktop() {
+        assert_eq!(parse_monitors("[]"), Some(vec![]));
+        for bad in ["", "unknown request", "{}", r#"[{"name":"A"}]"#] {
+            assert_eq!(parse_monitors(bad), None, "{bad}");
+        }
     }
 }

@@ -56,7 +56,10 @@ fn start() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "-h" | "--help" => return Ok(println!("{HELP}")),
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
             "--size" => {
                 o.size = args.next().and_then(|v| v.parse().ok()).filter(|v| (60.0..=400.0).contains(v)).ok_or("--size needs a number from 60 to 400")?
             }
@@ -116,7 +119,14 @@ fn guard(id: u32) -> Result<(), String> {
         }
     }
     let _ = std::io::stdin().read_to_end(&mut vec![]);
-    Hypr::connect()?.uninstall(Some(id))
+    let hypr = Hypr::connect()?;
+    // Hyprland may be too busy to answer right now; keep at it for as long as it exists.
+    while let Err(e) = hypr.uninstall(Some(id)) {
+        if e.starts_with(hypr::REFUSED) { return Err(e) }
+        if !hypr.running() { break }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
 }
 
 /// Sends the volume, as text lines, whenever it changes.
@@ -140,10 +150,9 @@ fn watch_volume() -> std::io::Result<UnixStream> {
             if !line.contains("'change' on sink #") { continue }
             let now = get();
             if now != last {
-                if let Some((v, muted)) = now {
-                    if writeln!(tx, "{}", if muted { 0.0 } else { v }).is_err() { break }
-                }
                 last = now;
+                let Some((v, muted)) = now else { continue };
+                if writeln!(tx, "{}", if muted { 0.0 } else { v }).is_err() { break }
             }
         }
         let _ = child.kill();
@@ -159,7 +168,7 @@ fn run(o: Options) -> Result<(), String> {
     lock.set_len(0).and_then(|_| write!(lock, "{id}")).map_err(|e| e.to_string())?;
 
     let hypr = Hypr::connect()?;
-    let mut mons = hypr.monitors();
+    let mons = hypr.monitors().ok_or("Hyprland does not report its monitors")?;
     let mut at = hypr.pointer().ok_or("Hyprland does not report the pointer position")?;
     let mut overlay = overlay::Overlay::new()?;
     overlay.sync(&mons)?;
@@ -172,7 +181,13 @@ fn run(o: Options) -> Result<(), String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("guard: {e}"))?;
-    hypr.install(id, !o.keep)?;
+    // The arrow is hidden only once Rho is known to be visible in its place; see the loop.
+    let mut hidden = false;
+    hypr.install(id, hidden)?;
+    let mut misses = 0;
+    // When to look at the monitors again, if at all.
+    let mut refresh: Option<Instant> = None;
+    let soon = || Some(Instant::now() + Duration::from_millis(500));
 
     let mut volume = if o.volume { watch_volume().ok() } else { None };
     let mut touch = touch::Touch::open();
@@ -191,7 +206,7 @@ fn run(o: Options) -> Result<(), String> {
         // While calm he is drawn less often, but the pointer is still checked quickly.
         let pace = brain.pace();
         let gap = if pace > 0.0 { Duration::from_secs_f32(1.0 / pace) } else { Duration::ZERO };
-        let check = if pace > 0.0 { Duration::from_millis(if pace < 15.0 { 33 } else { 16 }) } else { Duration::from_millis(1) };
+        let check = if !overlay.covers(at) { Duration::from_millis(50) } else if pace > 0.0 { Duration::from_millis(if pace < 15.0 { 33 } else { 16 }) } else { Duration::from_millis(1) };
         let wait = if overlay.state.frame { check.saturating_sub(stepped.elapsed()) } else { Duration::from_millis(100) };
 
         overlay.dispatch()?;
@@ -210,14 +225,10 @@ fn run(o: Options) -> Result<(), String> {
                         Event::WindowOpened => input.opened = true,
                         // A reload forgets runtime binds and settings.
                         Event::Reloaded => {
-                            hypr.install(id, !o.keep)?;
-                            mons = hypr.monitors();
-                            overlay.sync(&mons)?;
+                            hypr.install(id, hidden)?;
+                            refresh = Some(Instant::now());
                         }
-                        Event::Monitors => {
-                            mons = hypr.monitors();
-                            overlay.sync(&mons)?;
-                        }
+                        Event::Monitors => refresh = Some(Instant::now()),
                     }
                 }
             }
@@ -237,7 +248,30 @@ fn run(o: Options) -> Result<(), String> {
         // No callback for a while means nothing is being shown (locked, screen off): idle along slowly.
         if !overlay.state.frame && drawn.elapsed() < Duration::from_millis(500) { continue }
         if stepped.elapsed() < check { continue }
-        if let Some(p) = hypr.pointer() { at = p }
+        match hypr.pointer() {
+            Some(p) => (at, misses) = (p, 0),
+            None => misses += 1,
+        }
+        if refresh.is_none() && !overlay.covers(at) { refresh = soon() }
+        if refresh.is_some_and(|t| t <= Instant::now()) {
+            // Without an answer the current screens stay, and it is asked again.
+            refresh = match hypr.monitors() {
+                Some(mons) => {
+                    overlay.sync(&mons)?;
+                    None
+                }
+                None => soon(),
+            };
+        }
+        // There must always be a truthful pointer: the ember, or else the real arrow.
+        let hide = !o.keep && misses < 3 && overlay.covers(at);
+        if hide != hidden {
+            match hypr.install(id, hide) {
+                Ok(()) => hidden = hide,
+                Err(e) if e.starts_with(hypr::REFUSED) => return Err(e),
+                Err(_) => {} // busy; tried again next time round
+            }
+        }
         let news = at != input.p || held != input.held || input.press != [0; 3] || input.scroll != 0.0 || input.volume.is_some() || input.opened;
         if !news && drawn.elapsed() < gap {
             stepped = Instant::now();
@@ -253,6 +287,6 @@ fn run(o: Options) -> Result<(), String> {
         stepped = Instant::now();
         drawn = stepped;
         let pressed = held.iter().any(|h| *h);
-        overlay.show(&rig.draw(&pose), (!o.keep).then(|| (&ember[pressed as usize], at)))?;
+        overlay.show(&rig.draw(&pose), (hidden && misses < 3).then(|| (&ember[pressed as usize], at)))?;
     }
 }
