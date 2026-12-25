@@ -1,0 +1,179 @@
+//! Talking to Hyprland: pointer position, outputs, button reports and hiding the real cursor.
+
+use serde_json::Value;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub struct Hypr {
+    dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitor {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Press(usize),
+    Release(usize),
+    Scroll(f32),
+    WindowOpened,
+    Reloaded,
+    Monitors,
+}
+
+impl Hypr {
+    pub fn connect() -> Result<Hypr, String> {
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| "HYPRLAND_INSTANCE_SIGNATURE is not set; run this inside Hyprland")?;
+        let run = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set")?;
+        Ok(Hypr { dir: PathBuf::from(run).join("hypr").join(sig) })
+    }
+
+    pub fn ask(&self, cmd: &str) -> std::io::Result<String> {
+        let mut s = UnixStream::connect(self.dir.join(".socket.sock"))?;
+        s.set_read_timeout(Some(Duration::from_millis(1000)))?;
+        s.write_all(cmd.as_bytes())?;
+        let mut out = String::new();
+        s.read_to_string(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn pointer(&self) -> Option<(f32, f32)> {
+        let r = self.ask("cursorpos").ok()?;
+        let (x, y) = r.trim().split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    }
+
+    pub fn monitors(&self) -> Vec<Monitor> {
+        self.ask("j/monitors").map(|r| parse_monitors(&r)).unwrap_or_default()
+    }
+
+    /// Reports mouse buttons and the wheel as custom events, and hides the arrow.
+    ///
+    /// The binds are non-consuming, so every click still reaches the window under it, and
+    /// they live only in the running compositor: nothing is written to the user's config.
+    pub fn install(&self, id: u32, hide: bool) -> Result<(), String> {
+        let lua = format!(
+            r#"if rho_cursor then rho_cursor.off() end
+local b, o = {{}}, function(rel) return {{ non_consuming = true, ignore_mods = true, submap_universal = true, release = rel }} end
+for n, code in ipairs({{ 272, 273, 274 }}) do
+  b[#b + 1] = hl.bind("mouse:" .. code, hl.dsp.event("rho:press:" .. (n - 1)), o(false))
+  b[#b + 1] = hl.bind("mouse:" .. code, hl.dsp.event("rho:release:" .. (n - 1)), o(true))
+end
+b[#b + 1] = hl.bind("mouse_up", hl.dsp.event("rho:scroll:-1"), o(false))
+b[#b + 1] = hl.bind("mouse_down", hl.dsp.event("rho:scroll:1"), o(false))
+local hide = {hide} and not hl.get_config("cursor.invisible")
+if hide then hl.config({{ cursor = {{ invisible = true }} }}) end
+rho_cursor = {{ id = {id}, off = function()
+  for _, h in ipairs(b) do h:unbind() end
+  if hide then hl.config({{ cursor = {{ invisible = false }} }}) end
+  rho_cursor = nil
+end }}"#
+        );
+        self.eval(&lua)
+    }
+
+    /// Undoes `install`. With an id, only if that instance is still the one installed.
+    pub fn uninstall(&self, id: Option<u32>) -> Result<(), String> {
+        let same = id.map(|i| format!(" and rho_cursor.id == {i}")).unwrap_or_default();
+        self.eval(&format!("if rho_cursor{same} then rho_cursor.off() end"))
+    }
+
+    fn eval(&self, lua: &str) -> Result<(), String> {
+        match self.ask(&format!("eval {lua}")) {
+            Ok(r) if r.trim() == "ok" => Ok(()),
+            Ok(r) => Err(format!("Hyprland refused: {}", r.trim())),
+            Err(e) => Err(format!("cannot reach Hyprland: {e}")),
+        }
+    }
+
+    pub fn events(&self) -> std::io::Result<Events> {
+        let s = UnixStream::connect(self.dir.join(".socket2.sock"))?;
+        s.set_nonblocking(true)?;
+        Ok(Events { s, buf: vec![] })
+    }
+}
+
+fn parse_monitors(json: &str) -> Vec<Monitor> {
+    let Ok(Value::Array(list)) = serde_json::from_str(json) else { return vec![] };
+    list.iter()
+        .filter_map(|m| {
+            let n = |k: &str| m[k].as_f64().map(|v| v as f32);
+            let scale = n("scale")?.max(0.1);
+            let (w, h) = (n("width")? / scale, n("height")? / scale);
+            let (w, h) = if m["transform"].as_i64().unwrap_or(0) % 2 == 1 { (h, w) } else { (w, h) };
+            Some(Monitor { name: m["name"].as_str()?.to_string(), x: n("x")?, y: n("y")?, w, h, scale })
+        })
+        .collect()
+}
+
+pub struct Events {
+    pub s: UnixStream,
+    buf: Vec<u8>,
+}
+impl Events {
+    /// Everything that arrived; Err once Hyprland has closed the socket.
+    pub fn read(&mut self) -> std::io::Result<Vec<Event>> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.s.read(&mut chunk) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut out = vec![];
+        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            out.extend(parse_event(String::from_utf8_lossy(&line).trim_end()));
+        }
+        Ok(out)
+    }
+}
+
+fn parse_event(line: &str) -> Option<Event> {
+    let (name, data) = line.split_once(">>")?;
+    match name {
+        "custom" => {
+            let (kind, v) = data.strip_prefix("rho:")?.split_once(':')?;
+            match kind {
+                "press" => v.parse().ok().filter(|b| *b < 3).map(Event::Press),
+                "release" => v.parse().ok().filter(|b| *b < 3).map(Event::Release),
+                "scroll" => v.parse().ok().map(Event::Scroll),
+                _ => None,
+            }
+        }
+        "openwindow" => Some(Event::WindowOpened),
+        "configreloaded" => Some(Event::Reloaded),
+        "monitoradded" | "monitorremoved" => Some(Event::Monitors),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn events() {
+        assert_eq!(parse_event("custom>>rho:press:1"), Some(Event::Press(1)));
+        assert_eq!(parse_event("custom>>rho:scroll:-1"), Some(Event::Scroll(-1.0)));
+        assert_eq!(parse_event("custom>>rho:press:7"), None);
+        assert_eq!(parse_event("custom>>something else"), None);
+        assert_eq!(parse_event("openwindow>>55,1,kitty,a>>b"), Some(Event::WindowOpened));
+    }
+    #[test]
+    fn rotated_and_scaled_monitors() {
+        let m = parse_monitors(r#"[{"name":"A","x":0,"y":0,"width":2880,"height":1800,"scale":2.0,"transform":0},{"name":"B","x":1440,"y":-5,"width":1920,"height":1080,"scale":1.0,"transform":1}]"#);
+        assert_eq!((m[0].w, m[0].h, m[1].w, m[1].h), (1440.0, 900.0, 1080.0, 1920.0));
+    }
+}

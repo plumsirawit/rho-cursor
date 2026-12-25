@@ -1,0 +1,4 @@
+# Lets the logged-in user read touchpads and pointing sticks (never keyboards),
+# so Rho can see two-finger and TrackPoint scrolling.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_POINTINGSTICK}=="1", TAG+="uaccess"
