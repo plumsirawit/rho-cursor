@@ -10,7 +10,7 @@ mod sheet;
 mod touch;
 
 use brain::{Brain, Input};
-use hypr::{Event, Hypr};
+use hypr::{Arrow, Event, Hypr};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -182,8 +182,8 @@ fn run(o: Options) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("guard: {e}"))?;
     // The arrow is hidden only once Rho is known to be visible in its place; see the loop.
-    let mut hidden = false;
-    hypr.install(id, hidden)?;
+    hypr.install(id, false)?;
+    let mut arrow = Arrow::Visible;
     let mut misses = 0;
     // When to look at the monitors again, if at all.
     let mut refresh: Option<Instant> = None;
@@ -225,7 +225,7 @@ fn run(o: Options) -> Result<(), String> {
                         Event::WindowOpened => input.opened = true,
                         // A reload forgets runtime binds and settings.
                         Event::Reloaded => {
-                            hypr.install(id, hidden)?;
+                            arrow = Arrow::Unknown;
                             refresh = Some(Instant::now());
                         }
                         Event::Monitors => refresh = Some(Instant::now()),
@@ -265,13 +265,7 @@ fn run(o: Options) -> Result<(), String> {
         }
         // There must always be a truthful pointer: the ember, or else the real arrow.
         let hide = !o.keep && misses < 3 && overlay.covers(at);
-        if hide != hidden {
-            match hypr.install(id, hide) {
-                Ok(()) => hidden = hide,
-                Err(e) if e.starts_with(hypr::REFUSED) => return Err(e),
-                Err(_) => {} // busy; tried again next time round
-            }
-        }
+        arrow.settle(hide, |hide| hypr.install(id, hide))?;
         let news = at != input.p || held != input.held || input.press != [0; 3] || input.scroll != 0.0 || input.volume.is_some() || input.opened;
         if !news && drawn.elapsed() < gap {
             stepped = Instant::now();
@@ -287,6 +281,6 @@ fn run(o: Options) -> Result<(), String> {
         stepped = Instant::now();
         drawn = stepped;
         let pressed = held.iter().any(|h| *h);
-        overlay.show(&rig.draw(&pose), (hidden && misses < 3).then(|| (&ember[pressed as usize], at)))?;
+        overlay.show(&rig.draw(&pose), (hide && arrow != Arrow::Visible).then(|| (&ember[pressed as usize], at)))?;
     }
 }

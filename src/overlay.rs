@@ -222,16 +222,20 @@ impl State {
 
     fn configured(&mut self, layer: &layer::ZwlrLayerSurfaceV1, serial: u32, w: u32, h: u32, qh: &QueueHandle<State>) {
         let shm = self.shm.as_ref().unwrap();
-        let Some(s) = self.outputs.iter_mut().filter_map(|o| o.screen.as_mut()).find(|s| s.layer == *layer) else { return };
+        let Some(o) = self.outputs.iter_mut().find(|o| o.screen.as_ref().is_some_and(|s| s.layer == *layer)) else { return };
+        let Some(s) = o.screen.as_mut() else { return };
         layer.ack_configure(serial);
         s.view.set_destination(w.max(1) as i32, h.max(1) as i32);
         if !s.ready {
             // One transparent pixel, stretched over the screen.
-            if let Ok(px) = Shm::new(shm, qh, 4) {
-                let b = px.pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, qh, (0, 0));
-                s.surface.attach(Some(&b), 0, 0);
-                s.surface.damage_buffer(0, 0, 1, 1);
-            }
+            let Ok(px) = Shm::new(shm, qh, 4) else {
+                // Never shown, so not usable. The main loop notices and builds a new one.
+                o.drop_screen();
+                return;
+            };
+            let b = px.pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, qh, (0, 0));
+            s.surface.attach(Some(&b), 0, 0);
+            s.surface.damage_buffer(0, 0, 1, 1);
             s.ready = true;
         }
         s.surface.commit();

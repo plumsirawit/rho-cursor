@@ -106,6 +106,8 @@ end }}"#
     fn eval(&self, lua: &str) -> Result<(), String> {
         match self.ask(&format!("eval {lua}"), 1000) {
             Ok(r) if r.trim() == "ok" => Ok(()),
+            // Closed without a word: it may or may not have run.
+            Ok(r) if r.trim().is_empty() => Err("Hyprland did not answer".into()),
             Ok(r) => Err(format!("{REFUSED}: {}", r.trim())),
             Err(e) => Err(format!("cannot reach Hyprland: {e}")),
         }
@@ -129,6 +131,30 @@ fn parse_monitors(json: &str) -> Option<Vec<Monitor>> {
             Some(Monitor { name: m["name"].as_str()?.to_string(), x: n("x")?, y: n("y")?, w, h, scale })
         })
         .collect()
+}
+
+/// What is known about the real arrow. A request that times out may still have been carried
+/// out, so after a failure nothing is assumed until Hyprland confirms the next one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Arrow {
+    Visible,
+    Hidden,
+    Unknown,
+}
+impl Arrow {
+    /// Brings the arrow to the wanted state unless it is known to be there already. Failures
+    /// leave it unknown, to be settled by a later call; only a refusal is an error.
+    pub fn settle(&mut self, hide: bool, send: impl FnOnce(bool) -> Result<(), String>) -> Result<(), String> {
+        let want = if hide { Arrow::Hidden } else { Arrow::Visible };
+        if *self == want { return Ok(()) }
+        *self = Arrow::Unknown;
+        match send(hide) {
+            Ok(()) => *self = want,
+            Err(e) if e.starts_with(REFUSED) => return Err(e),
+            Err(_) => {}
+        }
+        Ok(())
+    }
 }
 
 pub struct Events {
@@ -191,6 +217,21 @@ mod tests {
     fn rotated_and_scaled_monitors() {
         let m = parse_monitors(r#"[{"name":"A","x":0,"y":0,"width":2880,"height":1800,"scale":2.0,"transform":0},{"name":"B","x":1440,"y":-5,"width":1920,"height":1080,"scale":1.0,"transform":1}]"#).unwrap();
         assert_eq!((m[0].w, m[0].h, m[1].w, m[1].h), (1440.0, 900.0, 1080.0, 1920.0));
+    }
+    #[test]
+    fn a_lost_reply_never_leaves_the_arrow_hidden() {
+        // The compositor obeys, but the reply to `hide` gets lost.
+        let mut really_hidden = false;
+        let mut arrow = Arrow::Visible;
+        arrow.settle(true, |h| { really_hidden = h; Err("cannot reach Hyprland: timed out".into()) }).unwrap();
+        assert_eq!((arrow, really_hidden), (Arrow::Unknown, true));
+        // Rho can no longer stand in for it: this must send, not assume it is visible.
+        arrow.settle(false, |h| { really_hidden = h; Ok(()) }).unwrap();
+        assert_eq!((arrow, really_hidden), (Arrow::Visible, false));
+        // Settled states are not sent again, and refusals are reported.
+        arrow.settle(false, |_| panic!("sent twice")).unwrap();
+        assert!(arrow.settle(true, |_| Err(format!("{REFUSED}: no"))).is_err());
+        assert_eq!(arrow, Arrow::Unknown);
     }
     #[test]
     fn a_bad_answer_is_not_an_empty_desktop() {
